@@ -58,13 +58,5 @@ Settings and browser sign-in data are stored locally for the current Windows use
 If startup fails, check `startup-errors.log`. If the app starts but generation or Anki import fails, check `diagnostics.log`.  
 如果程序无法启动，请查看 `startup-errors.log`；如果程序已启动但生成或导入失败，请查看 `diagnostics.log`。
 
-## GitHub publishing / 发布到 GitHub
-
-For a public repository, upload the source files and README. Publish the portable ZIP as a GitHub Release asset so users can download it without browsing the source. Before publishing, review the files and remove any personal settings, logs, browser profile data, or credentials.  
-公开发布时，将源码文件和本 README 上传到 GitHub 仓库；再把便携 ZIP 作为 GitHub Release 附件，方便用户直接下载。发布前请检查文件，确认没有个人设置、日志、浏览器配置文件或账号凭据。
-
-Suggested repository description: **A lightweight Windows tray app for creating English/Japanese vocabulary cards in Anki with ChatGPT.**  
-仓库简介建议：**A lightweight Windows tray app for creating English/Japanese vocabulary cards in Anki with ChatGPT.**
-
 This project automates the ChatGPT website and may need updates if its page structure changes. Use the app in accordance with the terms of the services you use.  
 本项目通过自动化操作 ChatGPT 网页工作；如果网页结构改变，程序可能需要更新。请遵守所使用服务的相关条款。
