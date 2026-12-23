@@ -7,7 +7,7 @@ $script:ConfigFile = Join-Path $script:AppDir 'settings.json'
 $script:DiagFile = Join-Path $script:AppDir 'diagnostics.log'
 $script:FallbackDiagFile = Join-Path $PSScriptRoot 'diagnostics.log'
 $script:IconPath = Join-Path $PSScriptRoot 'AnkiVocabTray.ico'
-$script:AppVersion = '1.1.3'
+$script:AppVersion = '1.1.4'
 $script:LastChatText = ''
 try { if (-not (Test-Path $script:AppDir)) { [void](New-Item -ItemType Directory -Path $script:AppDir -Force) } }
 catch { $script:AppDir=$PSScriptRoot; $script:ConfigFile=Join-Path $script:AppDir 'settings.json'; $script:DiagFile=Join-Path $script:AppDir 'diagnostics.log' }
@@ -66,11 +66,21 @@ function Get-LatestWordTail($text,$expectedWord) {
     return [pscustomobject]@{Word=$latestWord;Text=$tail}
 }
 
-function Test-KanjiReading($inputWord,$data) {
-    if(-not [regex]::IsMatch([string]$inputWord,'[\u3400-\u4DBF\u4E00-\u9FFF々〆]')){return $true}
-    $headword=[string]$data.japanese_word
-    $reading=[string]$data.japanese_reading
-    return ($headword.Trim() -eq ([string]$inputWord).Trim() -and [regex]::IsMatch($reading,'[\u3040-\u309F]'))
+function Test-JapaneseHeadword($inputWord,$data) {
+    $inputText=([string]$inputWord).Trim()
+    $headword=([string]$data.japanese_word).Trim()
+    $reading=([string]$data.japanese_reading).Trim()
+    if([string]::IsNullOrWhiteSpace($headword)){return $false}
+    $kanjiPattern='[\u3400-\u4DBF\u4E00-\u9FFF々〆]'
+    $hiraganaPattern='^[\u3041-\u3096\u309D-\u309Fー]+$'
+    $inputHasJapanese=[regex]::IsMatch($inputText,'[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF々〆]')
+    if($inputHasJapanese){
+        if($headword -ne $inputText){return $false}
+        if([regex]::IsMatch($inputText,$kanjiPattern)){return [regex]::IsMatch($reading,$hiraganaPattern)}
+        return ([string]::IsNullOrWhiteSpace($reading) -or [regex]::IsMatch($reading,$hiraganaPattern))
+    }
+    if([regex]::IsMatch($headword,$kanjiPattern)){return [regex]::IsMatch($reading,$hiraganaPattern)}
+    return [regex]::IsMatch($headword,'[\u30A1-\u30FA\u30FD-\u30FFー]')
 }
 
 function New-Label($text,$x,$y,$width=100) {
@@ -136,8 +146,10 @@ function Add-VocabularyNote($word,$zh,$ja,$en,$example,$japaneseWord,$japaneseRe
         [void](Invoke-Anki 'updateModelTemplates' @{model=@{name=$model;templates=@{$templateName=@{Front=$front;Back=$back}}}})
         [void](Invoke-Anki 'updateModelStyling' @{model=@{name=$model;css=$css}})
     }
-    $note=@{deckName=$script:Config.Deck;modelName=$model;fields=@{JapaneseWord=$japaneseWord;JapaneseReading=$japaneseReading;Word=$word;ChineseMeaning=$zh;JapaneseExample=$ja;EnglishExample=$en};tags=@('VocabTray');options=@{allowDuplicate=$true}}
-    Write-Diagnostic "Adding note with duplicates allowed: deck=$($script:Config.Deck); word=$word"
+    $note=@{deckName=$script:Config.Deck;modelName=$model;fields=@{JapaneseWord=$japaneseWord;JapaneseReading=$japaneseReading;Word=$word;ChineseMeaning=$zh;JapaneseExample=$ja;EnglishExample=$en};tags=@('VocabTray');options=@{allowDuplicate=$false;duplicateScope='deck';duplicateScopeOptions=@{deckName=$script:Config.Deck;checkChildren=$false;checkAllModels=$true}}}
+    $canAdd=@(Invoke-Anki 'canAddNotes' @{notes=@($note)})
+    if($canAdd.Count -eq 0 -or -not [bool]$canAdd[0]){throw "Duplicate entry: '$word' already exists in deck '$($script:Config.Deck)'. No card was added."}
+    Write-Diagnostic "Duplicate check passed: deck=$($script:Config.Deck); word=$word"
     [void](Invoke-Anki 'addNote' @{note=$note})
 }
 
@@ -238,7 +250,7 @@ function Invoke-ChatGPTWord($word,$status,$form,$onSent,$onSentContext,$forceNew
         $existingTurn=Get-LatestWordTail $beforeMainTail $word
         if(-not $forceNew -and $null -ne $existingTurn){
             $existingAnswer=Find-VocabularyJson $existingTurn.Text
-            if($null -ne $existingAnswer -and (Test-KanjiReading $word $existingAnswer.Data)){
+            if($null -ne $existingAnswer -and (Test-JapaneseHeadword $word $existingAnswer.Data)){
                 $script:LastChatText=$existingAnswer.Raw
                 Write-Diagnostic "Reusing the existing latest answer: word=$word; chars=$($existingAnswer.Raw.Length)"
                 if($onSent){& $onSent $onSentContext}
@@ -247,7 +259,7 @@ function Invoke-ChatGPTWord($word,$status,$form,$onSent,$onSentContext,$forceNew
             if($null -ne $existingAnswer){Write-Diagnostic "Skipped cached answer because Japanese headword or kana reading did not validate: word=$word"}
         }
         $sendText=$requestText
-        if($forceNew){$sendText+="`nRegenerate the complete vocabulary JSON. Repeat this Japanese headword exactly. If it contains kanji, JapaneseReading must be a non-empty hiragana reading."}
+        if($forceNew){$sendText+="`nRegenerate the complete vocabulary JSON for this input. Provide a Japanese equivalent in JapaneseWord. For English input, if JapaneseWord has no kanji it must contain katakana; if it has kanji, provide a non-empty all-hiragana JapaneseReading. For Japanese input, repeat the input exactly and include a hiragana reading when it has kanji."}
         $requestJson=ConvertTo-Json -InputObject $sendText -Compress
         [void](Invoke-CdpJs $ws "(()=>{const e=document.querySelector('#prompt-textarea')||document.querySelector('textarea')||document.querySelector('[contenteditable=true]');if(!e)return false;e.focus();e.click();return true})()")
         [void](Invoke-Cdp $ws 'Input.insertText' @{text=$sendText})
@@ -356,10 +368,10 @@ function Invoke-ChatGPTWord($word,$status,$form,$onSent,$onSentContext,$forceNew
 
 function Copy-InitPrompt {
     $prompt=@'
-You are my English/Japanese vocabulary card assistant. I will send one English or Japanese word at a time. Give the original Japanese headword when the input is Japanese, its accurate hiragana reading when it contains kanji, one English headword, one concise Chinese meaning, one natural Japanese example sentence, and one natural English example sentence. If the input contains kanji, japanese_word MUST exactly repeat the input and japanese_reading MUST be a non-empty hiragana reading; never leave it blank. For English input, leave japanese_word and japanese_reading empty. For Japanese input without kanji, leave japanese_reading empty. Do not add readings to either example sentence. Keep the meaning short and useful for a vocabulary card. Make both examples use the English headword's sense.
+You are my English/Japanese vocabulary card assistant. I will send one English or Japanese word at a time. Always provide a natural Japanese equivalent in japanese_word. For English input, never leave japanese_word empty: if the Japanese equivalent contains no kanji, it MUST contain at least one katakana character; if it contains kanji, japanese_reading MUST be a non-empty hiragana reading. For Japanese input, repeat the original headword exactly; if it contains kanji, japanese_reading MUST be a non-empty hiragana reading. For Japanese input without kanji, leave japanese_reading empty. Give one English headword, one concise Chinese meaning, one natural Japanese example sentence, and one natural English example sentence. Do not add readings to either example sentence. Keep the meaning short and useful for a vocabulary card. Make both examples use the English headword's sense.
 
 For each word, return exactly one JSON object with no Markdown fences or extra commentary. Use these exact keys: japanese_word, japanese_reading, english_word, chinese_meaning, japanese_example, english_example.
-{"japanese_word":"登録","japanese_reading":"とうろく","english_word":"registration","chinese_meaning":"登记；注册","japanese_example":"イベントに参加するには、事前の登録が必要です。","english_example":"Registration is required before you can attend the event."}
+{"japanese_word":"コーヒー","japanese_reading":"","english_word":"coffee","chinese_meaning":"咖啡","japanese_example":"朝はコーヒーを一杯飲みます。","english_example":"I drink a cup of coffee in the morning."}
 '@
     [System.Windows.Forms.Clipboard]::SetText($prompt.Trim())
     $notify.ShowBalloonTip(2500,'Setup prompt copied','Open ChatGPT separately, then paste and send the prompt in a dedicated chat.', [System.Windows.Forms.ToolTipIcon]::Info)
@@ -384,7 +396,7 @@ function Create-DesktopShortcut {
     $notify.ShowBalloonTip(3000,'Shortcut created','Anki Vocab Tray shortcut added to your desktop.',[System.Windows.Forms.ToolTipIcon]::Info)
 }
 
-function Expand-EntryPanel($form,$wordBox,$generateButton,$fields,$detailControls,$status,$errorText,$copyError,$addButton,$regenerateButton) {
+function Expand-EntryPanel($form,$wordBox,$generateButton,$fields,$detailControls,$status,$errorText,$copyError,$addButton,$regenerateButton,$skipButton) {
     $expandedWidth=[Math]::Max(480,$form.ClientSize.Width)
     Write-Diagnostic "Expanding review panel: formType=$($form.GetType().FullName); currentClientSize=$($form.ClientSize.Width)x$($form.ClientSize.Height)"
     $form.ClientSize=New-Object System.Drawing.Size($expandedWidth,670)
@@ -392,23 +404,23 @@ function Expand-EntryPanel($form,$wordBox,$generateButton,$fields,$detailControl
     foreach($fieldBox in $fields.Values){$fieldBox.Width=$expandedWidth-40}
     $status.Location=New-Object System.Drawing.Point(20,120);$status.Width=$expandedWidth-40
     $errorText.Location=New-Object System.Drawing.Point(20,565);$errorText.Width=$expandedWidth-40
-    $copyError.Location=New-Object System.Drawing.Point(20,620);$addButton.Location=[System.Drawing.Point]::new(($expandedWidth - 130),620);$regenerateButton.Location=[System.Drawing.Point]::new(($expandedWidth - 260),620)
+    $copyError.Location=New-Object System.Drawing.Point(20,620);$skipButton.Location=[System.Drawing.Point]::new(($expandedWidth - 300),620);$regenerateButton.Location=[System.Drawing.Point]::new(($expandedWidth - 230),620);$addButton.Location=[System.Drawing.Point]::new(($expandedWidth - 130),620)
     $form.SuspendLayout()
     foreach($control in $detailControls){$control.Visible=$true}
     foreach($control in $detailControls){$control.BringToFront()}
     $fields['JapaneseWord'].Text='Waiting for ChatGPT…';$fields['JapaneseReading'].Text='';$fields['Word'].Text='Waiting for ChatGPT…';$fields['Japanese'].Text='Waiting for ChatGPT…';$fields['English'].Text='Waiting for ChatGPT…';$fields['Chinese'].Text='Waiting for ChatGPT…'
     $status.Visible=$true;$status.Text='Word sent. Waiting for response…';$status.ForeColor=[System.Drawing.Color]::DimGray
-    $addButton.Visible=$false;$regenerateButton.Visible=$false;$errorText.Visible=$false;$copyError.Visible=$false
+    $addButton.Visible=$false;$regenerateButton.Visible=$false;$skipButton.Visible=$false;$errorText.Visible=$false;$copyError.Visible=$false
     $form.ResumeLayout($true);$form.PerformLayout();$form.Refresh();[System.Windows.Forms.Application]::DoEvents()
 }
 
-function Reset-EntryPanel($form,$wordBox,$generateButton,$fields,$detailControls,$status,$errorText,$copyError,$addButton,$regenerateButton) {
+function Reset-EntryPanel($form,$wordBox,$generateButton,$fields,$detailControls,$status,$errorText,$copyError,$addButton,$regenerateButton,$skipButton) {
     $form.SuspendLayout()
     foreach($control in $detailControls){$control.Visible=$false}
     foreach($fieldBox in $fields.Values){$fieldBox.Text=''}
     $wordBox.Text='';$wordBox.Width=440
     $generateButton.Location=[System.Drawing.Point]::new(350,80);$generateButton.Enabled=$true
-    $addButton.Visible=$false;$addButton.Enabled=$true;$regenerateButton.Visible=$false;$regenerateButton.Enabled=$true
+    $addButton.Visible=$false;$addButton.Enabled=$true;$regenerateButton.Visible=$false;$regenerateButton.Enabled=$true;$skipButton.Visible=$false;$skipButton.Enabled=$true
     $errorText.Text='';$errorText.Visible=$false;$copyError.Visible=$false
     $status.Location=[System.Drawing.Point]::new(20,120);$status.Width=440;$status.Text='';$status.Visible=$false;$status.ForeColor=[System.Drawing.Color]::DimGray
     $form.ClientSize=[System.Drawing.Size]::new(480,120)
@@ -428,8 +440,9 @@ function Show-Entry {
     $errorText=New-TextBox 20 565 440 48 $true; $errorText.ReadOnly=$true; $errorText.Visible=$false; $errorText.ScrollBars='Vertical'; $errorText.Anchor=[System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right; $f.Controls.Add($errorText)
     $copyError=New-Object System.Windows.Forms.Button; $copyError.Text='Copy Error Details'; $copyError.Location=New-Object System.Drawing.Point(20,620); $copyError.Size=New-Object System.Drawing.Size(160,30); $copyError.Visible=$false; $copyError.Anchor=[System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left; $f.Controls.Add($copyError)
     $copyError.Add_Click({ [System.Windows.Forms.Clipboard]::SetText($errorText.Text); $status.Text='Error details copied.'; $status.ForeColor=[System.Drawing.Color]::DarkGreen })
-    $regen=New-Object System.Windows.Forms.Button; $regen.Text='Regenerate'; $regen.Location=New-Object System.Drawing.Point(220,620); $regen.Size=New-Object System.Drawing.Size(120,34); $regen.Visible=$false; $regen.Anchor=[System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right; $f.Controls.Add($regen)
+    $regen=New-Object System.Windows.Forms.Button; $regen.Text='Regenerate'; $regen.Location=New-Object System.Drawing.Point(250,620); $regen.Size=New-Object System.Drawing.Size(100,34); $regen.Visible=$false; $regen.Anchor=[System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right; $f.Controls.Add($regen)
     $add=New-Object System.Windows.Forms.Button; $add.Text='Add to Anki'; $add.Location=New-Object System.Drawing.Point(350,620); $add.Size=New-Object System.Drawing.Size(110,34); $add.Visible=$false; $add.Anchor=[System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right; $f.Controls.Add($add)
+    $skip=New-Object System.Windows.Forms.Button; $skip.Text='Skip'; $skip.Location=New-Object System.Drawing.Point(180,620); $skip.Size=New-Object System.Drawing.Size(70,34); $skip.Visible=$false; $skip.Anchor=[System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right; $f.Controls.Add($skip)
     $forceNewState=@{Value=$false}
     $gen.Add_Click({
         if(-not $gen.Enabled){return}
@@ -437,24 +450,24 @@ function Show-Entry {
         $sendState=@{Confirmed=$false}
         $f.ClientSize=New-Object System.Drawing.Size([Math]::Max(480,$f.ClientSize.Width),145)
         $status.Location=New-Object System.Drawing.Point(20,120);$status.Width=$f.ClientSize.Width-40;$status.Text='Sending word to ChatGPT…';$status.ForeColor=[System.Drawing.Color]::DimGray;$status.Visible=$true
-        $errorText.Visible=$false;$copyError.Visible=$false;$add.Visible=$false;$regen.Visible=$false
+        $errorText.Visible=$false;$copyError.Visible=$false;$add.Visible=$false;$regen.Visible=$false;$skip.Visible=$false
         $forceNew=$forceNewState.Value;$forceNewState.Value=$false
         $gen.Enabled=$false;$f.Refresh();[System.Windows.Forms.Application]::DoEvents()
         $onSent={
             param($context)
             $context.SendState.Confirmed=$true
-            Expand-EntryPanel $context.Form $context.WordBox $context.GenerateButton $context.Fields $context.DetailControls $context.Status $context.ErrorText $context.CopyError $context.AddButton $context.RegenerateButton
+            Expand-EntryPanel $context.Form $context.WordBox $context.GenerateButton $context.Fields $context.DetailControls $context.Status $context.ErrorText $context.CopyError $context.AddButton $context.RegenerateButton $context.SkipButton
         }
-        $onSentContext=@{Form=$f;WordBox=$word;GenerateButton=$gen;Fields=$fields;DetailControls=$detailControls;Status=$status;ErrorText=$errorText;CopyError=$copyError;AddButton=$add;RegenerateButton=$regen;SendState=$sendState}
+        $onSentContext=@{Form=$f;WordBox=$word;GenerateButton=$gen;Fields=$fields;DetailControls=$detailControls;Status=$status;ErrorText=$errorText;CopyError=$copyError;AddButton=$add;RegenerateButton=$regen;SkipButton=$skip;SendState=$sendState}
         try {
             $obj=Invoke-ChatGPTWord $word.Text.Trim() $status $f $onSent $onSentContext $forceNew
             $status.Text='Formatting the recognized answer for review…';$status.ForeColor=[System.Drawing.Color]::DimGray;$f.Refresh()
             $fields['JapaneseWord'].Text=[string]$obj.japanese_word; $fields['JapaneseReading'].Text=[string]$obj.japanese_reading; $fields['Word'].Text=[string]$obj.english_word; $fields['Chinese'].Text=[string]$obj.chinese_meaning; $fields['Japanese'].Text=[string]$obj.japanese_example; $fields['English'].Text=[string]$obj.english_example
-            $kanaValid=Test-KanjiReading $word.Text.Trim() $obj
-            $regen.Visible=$true;$regen.Enabled=$true;$add.Visible=$kanaValid
+            $headwordValid=Test-JapaneseHeadword $word.Text.Trim() $obj
+            $regen.Visible=$true;$regen.Enabled=$true;$skip.Visible=$true;$add.Visible=$headwordValid
             $status.Location=New-Object System.Drawing.Point(20,540)
-            if($kanaValid){$status.Text='Response recognized. Review the fields before adding.';$status.ForeColor=[System.Drawing.Color]::DarkGreen}else{$status.Text='Kanji headword or hiragana reading is missing or incorrect. Click Regenerate.';$status.ForeColor=[System.Drawing.Color]::Firebrick}
-            Write-Diagnostic "Review fields populated: word=$([string]$obj.english_word); Japanese headword matches=$([string]$obj.japanese_word -eq $word.Text.Trim()); readingChars=$(([string]$obj.japanese_reading).Length); kanjiReadingValid=$kanaValid"
+            if($headwordValid){$status.Text='Response recognized. Review the fields before adding.';$status.ForeColor=[System.Drawing.Color]::DarkGreen}else{$status.Text='Japanese headword or kana reading is missing or invalid. Click Regenerate or Skip.';$status.ForeColor=[System.Drawing.Color]::Firebrick}
+            Write-Diagnostic "Review fields populated: word=$([string]$obj.english_word); japaneseHeadwordValid=$headwordValid; readingChars=$(([string]$obj.japanese_reading).Length)"
         } catch {
             $errorMessage=Get-EnglishErrorText $_.Exception.Message $_.Exception.GetType().Name
             $details="Generation failed: $errorMessage`r`nError type: $($_.Exception.GetType().FullName)`r`nLocation: $($_.ScriptStackTrace)`r`n`r`nMost recent captured text:`r`n$script:LastChatText"
@@ -491,16 +504,23 @@ function Show-Entry {
     })
     $add.Add_Click({
         if ([string]::IsNullOrWhiteSpace($fields['Word'].Text) -or [string]::IsNullOrWhiteSpace($fields['Chinese'].Text) -or [string]::IsNullOrWhiteSpace($fields['Japanese'].Text) -or [string]::IsNullOrWhiteSpace($fields['English'].Text)) { $status.Text='Review all four generated fields first.'; $status.ForeColor=[System.Drawing.Color]::Firebrick; return }
-        if(-not (Test-KanjiReading $word.Text.Trim() ([pscustomobject]@{japanese_word=$fields['JapaneseWord'].Text;japanese_reading=$fields['JapaneseReading'].Text}))){$status.Text='A valid hiragana reading is required for this kanji word.';$status.ForeColor=[System.Drawing.Color]::Firebrick;$regen.Visible=$true;return}
+        if(-not (Test-JapaneseHeadword $word.Text.Trim() ([pscustomobject]@{japanese_word=$fields['JapaneseWord'].Text;japanese_reading=$fields['JapaneseReading'].Text}))){$status.Text='Japanese headword or kana reading is missing or invalid. Regenerate the answer before adding.';$status.ForeColor=[System.Drawing.Color]::Firebrick;$regen.Visible=$true;$skip.Visible=$true;return}
         $add.Enabled=$false; $status.Text='Connecting to Anki…'; $status.ForeColor=[System.Drawing.Color]::DimGray; $f.Refresh()
-        try { Write-Diagnostic "Anki import started: word=$($fields['Word'].Text.Trim())"; Add-VocabularyNote $fields['Word'].Text.Trim() $fields['Chinese'].Text $fields['Japanese'].Text $fields['English'].Text '' $fields['JapaneseWord'].Text $fields['JapaneseReading'].Text; Write-Diagnostic "Anki import completed: word=$($fields['Word'].Text.Trim())"; Reset-EntryPanel $f $word $gen $fields $detailControls $status $errorText $copyError $add $regen; $notify.ShowBalloonTip(2500,'Anki Vocab Tray','Card added. Enter another word.',[System.Windows.Forms.ToolTipIcon]::Info) }
+        try { Write-Diagnostic "Anki import started: word=$($fields['Word'].Text.Trim()); deck=$($script:Config.Deck)"; Add-VocabularyNote $fields['Word'].Text.Trim() $fields['Chinese'].Text $fields['Japanese'].Text $fields['English'].Text '' $fields['JapaneseWord'].Text $fields['JapaneseReading'].Text; Write-Diagnostic "Anki import completed: word=$($fields['Word'].Text.Trim())"; Reset-EntryPanel $f $word $gen $fields $detailControls $status $errorText $copyError $add $regen $skip; $notify.ShowBalloonTip(2500,'Anki Vocab Tray','Card added. Enter another word.',[System.Windows.Forms.ToolTipIcon]::Info) }
         catch {
-            $details="Anki import failed: $(Get-EnglishErrorText $_.Exception.Message $_.Exception.GetType().Name)"
+            $errorMessage=Get-EnglishErrorText $_.Exception.Message $_.Exception.GetType().Name
+            $details="Anki import failed: $errorMessage"
             Write-Diagnostic $details
             $errorText.Text=$details; $errorText.Visible=$true; $copyError.Visible=$true
-            $status.Text='Import failed. Click Copy Error Details to copy the error.'; $status.ForeColor=[System.Drawing.Color]::Firebrick
+            if($errorMessage.StartsWith('Duplicate entry:')){$status.Text=$errorMessage}else{$status.Text='Import failed. Click Copy Error Details to copy the error.'}; $status.ForeColor=[System.Drawing.Color]::Firebrick
         }
         finally { $add.Enabled=$true }
+    })
+    $skip.Add_Click({
+        if(-not $skip.Enabled){return}
+        Write-Diagnostic "Vocabulary entry skipped: input=$($word.Text.Trim())"
+        Reset-EntryPanel $f $word $gen $fields $detailControls $status $errorText $copyError $add $regen $skip
+        $notify.ShowBalloonTip(1800,'Entry skipped','Enter another word.',[System.Windows.Forms.ToolTipIcon]::Info)
     })
     [void]$f.ShowDialog()
 }
